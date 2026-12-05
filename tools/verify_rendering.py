@@ -2,11 +2,12 @@
 import sys
 import tkinter as tk
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from dark_ruins_rpg import DarkRuins2D
-from game_models import Enemy, Projectile
+from dark_ruins_rpg import ATTACK_POTION_BONUS, ATTACK_POTION_DURATION, DISPEL_POTION_DURATION, DarkRuins2D
+from game_models import Enemy, Projectile, WORLD_SIZE
 
 
 def main():
@@ -48,9 +49,22 @@ def main():
             assert game._draw_minimap_contents.call_count == expected
         with patch("dark_ruins_rpg.time.perf_counter", return_value=10.12):
             game.canvas.begin_frame()
-            game._draw_minimap(1200, 720)
+            game._draw_minimap(*game._minimap_layout(1200, 720, 600, 360))
             game.canvas.end_frame()
         assert game._draw_minimap_contents.call_count == 3
+        # The minimap changes sides immediately, even within a cached frame interval.
+        player_position = game.px, game.py
+        game.px, game.py = WORLD_SIZE - 80, 140
+        with patch("dark_ruins_rpg.time.perf_counter", return_value=10.13):
+            game._draw()
+        minimap_background = game.canvas._groups["minimap"][0][1]
+        assert game.canvas.coords(minimap_background)[0] == 13
+        assert game._draw_minimap_contents.call_count == 4
+        game.px, game.py = player_position
+        with patch("dark_ruins_rpg.time.perf_counter", return_value=10.14):
+            game._draw()
+        assert game.canvas.coords(minimap_background)[0] > game.canvas.winfo_width() / 2
+        assert game._draw_minimap_contents.call_count == 5
         # Change the number and kind of foreground items, then move the camera.
         game.enemies.clear()
         game.attack_flash = 0.1
@@ -81,9 +95,71 @@ def main():
         labels = [game.canvas.itemcget(item, "text") for item in game.canvas.find_all()
                   if game.canvas.type(item) == "text"]
         assert any("護衛" in label and "1.5" in label for label in labels)
+
+        assert sorted(chest.potion for chest in game.chests) == ["attack", "attack", "dispel", "heal", "heal"]
+        heal_chest = next(chest for chest in game.chests if chest.potion == "heal")
+        game.px, game.py = heal_chest.x, heal_chest.y
+        game._draw()
+        assert any(game.canvas.itemcget(item, "text") == "[E] 宝箱を開ける"
+                   for item in game.canvas.find_all() if game.canvas.type(item) == "text")
+        interact, use = SimpleNamespace(keysym="e"), SimpleNamespace(keysym="v")
+        game._key_down(interact)
+        game._interact()
+        game.interact_cd = 0
+        game._interact()
+        game._key_up(interact)
+        assert heal_chest.opened and game.potions["heal"] == 1
+
+        for chest in game.chests:
+            if chest.potion == "attack":
+                game.px, game.py = chest.x, chest.y
+                game.interact_cd = 0
+                game._key_down(interact)
+                game._interact()
+                game._key_up(interact)
+        assert game.potions["attack"] == 2
+        game.hp = 50
+        game._key_down(use)
+        game._key_down(use)
+        assert game.hp == 85 and game.potions == {"heal": 0, "attack": 2, "dispel": 0}
+        game._key_up(use)
+        game._key_down(use)
+        game._key_up(use)
+        game._key_down(use)
+        game._key_up(use)
+        assert game.potions["attack"] == 1 and game.attack_potion_time == ATTACK_POTION_DURATION
+        game.skill, game.weapon = "none", "sword"
+        foe = Enemy("test", game.px + 40, game.py, 100, 10, 45, 20, "red")
+        with patch.object(game, "stage_events", ()):
+            game._hit_enemy(foe)
+            assert foe.hp == 100 - game.attack - ATTACK_POTION_BONUS
+            game._update_player_input(ATTACK_POTION_DURATION)
+            foe.hp = 100
+            game._hit_enemy(foe)
+            assert foe.hp == 100 - game.attack
+
+        dispel_chest = next(chest for chest in game.chests if chest.potion == "dispel")
+        game.px, game.py = dispel_chest.x, dispel_chest.y
+        game.interact_cd = 0
+        game._key_down(interact)
+        game._interact()
+        game._key_up(interact)
+        assert dispel_chest.opened and game.potions["dispel"] == 1
+
         game._reset_game(stage_seed=1017, preserve_progress=True)
         assert game.ally_command == "guard" and game.perfect_dodge_boost == 0
+        assert game.potions == {"heal": 0, "attack": 1, "dispel": 1}
+        assert all(not chest.opened for chest in game.chests)
+        tank = Enemy("盾の廃騎士", game.px, game.py - 100, 100, 10, 45, 29, "red", behavior="shield")
+        game.enemies = [tank]
         game._draw()
+        assert any(game.canvas.type(item) == "arc" for _, item, _, _ in game.canvas._groups[("enemy", id(tank))])
+        with patch.object(game, "_line_blocked", return_value=False):
+            game._key_down(use)
+        game._key_up(use)
+        assert game.potions["dispel"] == 0 and tank.shield_disabled_time == DISPEL_POTION_DURATION
+        game._draw()
+        assert all(game.canvas.type(item) != "arc" for _, item, _, _ in game.canvas._groups[("enemy", id(tank))])
         game.root.update_idletasks()
         print("Terrain/entity reuse, minimap throttling, foreground order, camera movement, menus, and alpha checks passed.")
     finally:

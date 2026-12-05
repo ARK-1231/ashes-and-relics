@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from dark_ruins_rpg import DarkRuins2D
 from game_options import GameOptions
-from game_models import PLAYER_ATTACK_COOLDOWN
+from game_models import Enemy, PLAYER_ATTACK_COOLDOWN
 
 
 class InputResponseTests(unittest.TestCase):
@@ -167,11 +167,9 @@ class InputResponseTests(unittest.TestCase):
         game = self.game
         game.px = game.py = 0
         game.facing = (1, 0)
-        inside = [SimpleNamespace(x=30, y=0, radius=10),
-                  SimpleNamespace(x=70, y=25, radius=10)]
-        wall_hidden = SimpleNamespace(x=90, y=0, radius=10)
-        outside = SimpleNamespace(x=-60, y=0, radius=10)
-        game.enemies = inside + [wall_hidden, outside]
+        game.enemies = [Enemy("test", x, y, 100, 10, 45, 10, "red")
+                        for x, y in ((30, 0), (70, 25), (90, 0), (-60, 0))]
+        inside = game.enemies[:2]
         game._line_blocked = lambda x1, y1, x2, y2, r: x2 == 90
         game._hit_enemy = Mock()
         game._remove_dead = Mock()

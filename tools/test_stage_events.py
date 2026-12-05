@@ -12,7 +12,7 @@ from unittest.mock import Mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from dark_ruins_rpg import DarkRuins2D  # noqa: E402
-from game_models import Enemy  # noqa: E402
+from game_models import Enemy, stage  # noqa: E402
 
 
 def enemy(name: str = "灰の兵士", *, boss: bool = False, hp: int = 40) -> Enemy:
@@ -80,7 +80,7 @@ class StageEventTests(unittest.TestCase):
     def test_summoned_enemy_cap_is_enforced(self) -> None:
         game = DarkRuins2D.__new__(DarkRuins2D)
         boss = enemy("王国の守護者", boss=True)
-        game.enemies = [boss] + [enemy() for _ in range(10)]
+        game.enemies = [boss] + [enemy() for _ in range(8)]
         for summoned in game.enemies[1:]:
             summoned.summoned = True
         game.stage_events = ("boss_command",)
@@ -90,7 +90,51 @@ class StageEventTests(unittest.TestCase):
         game._spawn_visual_effect = Mock()
         game._say = Mock()
         game._summon_boss_reinforcements()
-        self.assertEqual(len(game.enemies), 11)
+        self.assertEqual(len(game.enemies), 9)
+
+    def test_guardian_summons_all_three_roles_together(self) -> None:
+        game = DarkRuins2D.__new__(DarkRuins2D)
+        boss = enemy("王国の守護者", boss=True)
+        boss.x, boss.y = stage(960), stage(430)
+        game.px, game.py = stage(960), stage(650)
+        game.enemies = [boss]
+        game.stage_events = ("boss_command",)
+        game.dungeon_number = 1
+        game._blocked = Mock(return_value=False)
+        game._spawn_visual_effect = Mock()
+        game._say = Mock()
+        game._summon_boss_reinforcements()
+        tank, healer, attacker = game.enemies[1:]
+        self.assertEqual((tank.behavior, healer.behavior, attacker.behavior), ("shield", "healer", "normal"))
+        self.assertTrue(all(member.summoned for member in (tank, healer, attacker)))
+        self.assertGreater(tank.y, healer.y)
+
+    def test_specialists_join_distinct_squads_and_repeat_for_the_same_seed(self) -> None:
+        game = DarkRuins2D.__new__(DarkRuins2D)
+        game.px, game.py = stage(960), stage(1840)
+        game.ally_candidate_x, game.ally_candidate_y = 150, 150
+        game.relics = []
+        game.reachable_cells = {(x, y) for x in range(3, 57) for y in range(3, 57)}
+        game._blocked = Mock(return_value=False)
+
+        def assignments(seed, swarm):
+            game.stage_seed = seed
+            squad_index = -1
+            specialists = {}
+            for member in game._deploy_enemy_squads(swarm, (1, 1, 1)):
+                if member.behavior == "shield":
+                    squad_index += 1
+                if member.ranged or member.behavior == "charger":
+                    self.assertNotIn(member.name, specialists)
+                    specialists[member.name] = squad_index
+            self.assertEqual(squad_index + 1, 6 if swarm else 4)
+            self.assertEqual(len(set(specialists.values())), 2)
+            return specialists
+
+        for swarm in (False, True):
+            layouts = [assignments(seed, swarm) for seed in range(4)]
+            self.assertEqual(layouts[0], assignments(0, swarm))
+            self.assertTrue(any(layout != layouts[0] for layout in layouts[1:]))
 
     def test_blood_price_never_reduces_hp_below_one(self) -> None:
         game = DarkRuins2D.__new__(DarkRuins2D)

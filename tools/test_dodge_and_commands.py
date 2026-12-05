@@ -38,6 +38,7 @@ class DodgeAndCommandTests(unittest.TestCase):
         game.attack_cd = game.attack_flash = 0
         game.facing = (1, 0)
         game.options = GameOptions()
+        game.skill = "none"
         game.keys = set()
         game.ui_mode = "playing"
 
@@ -124,6 +125,38 @@ class DodgeAndCommandTests(unittest.TestCase):
         game._attack()
         self.assertEqual(game._hit_enemy.call_count, 2)
         self.assertEqual(game.perfect_dodge_boost, 0)
+
+    def test_blade_shortens_the_attack_interval(self):
+        game = self.game
+        game.skill = "blade"
+        game._aim_at_cursor = Mock()
+        game._attack()
+        self.assertAlmostEqual(game.attack_cd, game._weapon_stats()[3] * 0.8)
+
+    def test_wing_shortens_the_dodge_cooldown(self):
+        game = self.game
+        game.skill = "wing"
+        game.keys = {"space"}
+        game.dodge_cd = game.dodge_time = 0
+        game.canvas = SimpleNamespace(
+            winfo_width=lambda: 1280, winfo_height=lambda: 720,
+            winfo_pointerx=lambda: 300, winfo_pointery=lambda: 0,
+            winfo_rootx=lambda: 0, winfo_rooty=lambda: 0,
+        )
+        game._move_player = Mock()
+        game._update_player_movement(.02)
+        self.assertEqual(game.dodge_cd, 7)
+
+    def test_ward_protects_more_at_half_health(self):
+        game = self.game
+        game.skill = "ward"
+        game.dodge_time = game.hit_stop_time = game.armor_bonus = 0
+        game._start_screen_shake = Mock()
+        for hp, expected in ((51, 39), (50, 46)):
+            with self.subTest(hp=hp):
+                game.hp, game.hurt_invincible = hp, 0
+                game._damage_player(30, "test")
+                self.assertEqual(game.hp, expected)
 
     def test_boost_changes_real_damage_and_is_not_reused(self):
         game = self.game

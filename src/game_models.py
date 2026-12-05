@@ -42,6 +42,15 @@ class Relic:
 
 
 @dataclass
+class TreasureChest:
+    """A dungeon chest containing one usable potion."""
+    x: float
+    y: float
+    potion: str
+    opened: bool = False
+
+
+@dataclass
 class Enemy:
     """Runtime state shared by regular enemies and bosses."""
     name: str
@@ -78,6 +87,9 @@ class Enemy:
     charge_dx: float = 0.0
     charge_dy: float = 0.0
     guard_angle: float = 1.5707963267948966
+    squad_id: int | None = None
+    squad_flank: int = 0
+    shield_disabled_time: float = 0.0
 
     def __post_init__(self) -> None:
         if self.max_hp <= 0:
