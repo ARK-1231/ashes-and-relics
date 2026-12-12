@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import sys
+from collections import deque
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -66,6 +67,7 @@ class StageEventTests(unittest.TestCase):
         game.pending_revives = []
         game.boss_gate_locked = True
         game.dungeon_number = 3
+        game.story_queue = deque()
         game.truth = 0
         game.retry_used = False
         game.game_over = False

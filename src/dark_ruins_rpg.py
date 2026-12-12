@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections import deque
 from contextlib import contextmanager
 import math
 import random
@@ -95,6 +96,39 @@ SQUAD_DEPLOYMENTS = (
 )
 BOSS_PROJECTILE_STYLES = ("fan", "ring", "lance", "spiral", "wave")
 BOSS_PROJECTILE_DIRECTIONS = 16
+WEAPON_TECHNIQUES = {
+    "sword": ("踏み込み斬り", 4, 110, math.pi / 3, 1.25),
+    "spear": ("貫通突き", 5, 255, math.pi / 18, 1.4),
+    "axe": ("盾砕き", 6, 150, math.pi / 2, 1.2),
+}
+RANGED_ENEMY_SIGHT_RANGE = 1100
+RANGED_ENEMY_ATTACK_RANGE = 1000
+RANGED_ENEMY_PROJECTILE_SPEED = 330.0
+ARENA_EXIT = (stage(960), stage(230))
+INSCRIPTION_POSITION = (stage(1110), stage(560))
+STAIR_RADIUS = 38
+BOSS_ALTARS = ((stage(705), stage(510)), (stage(1215), stage(510)))
+BOSS_COVER = (
+    (stage(745), stage(290), stage(68), stage(100)),
+    (stage(1135), stage(425), stage(68), stage(100)),
+)
+DEBUG_KEYS = frozenset({"f3", "f4", "f5", "f6", "f7", "f8"})
+SECONDARY_RELIC_EFFECTS = {
+    "blade": "攻撃 +5 / 攻撃間隔 -10%",
+    "lantern": "影・ボスへ +4 / 被ダメージ -2",
+    "dark": "攻撃 +9 / 吸収による回復量半減（最大5）",
+    "chalice": "命中時 HP回復 +3",
+    "gauntlet": "攻撃 +11 / 通常敵を追加で9px吹き飛ばす",
+    "wing": "被ダメージ -4 / 回避の待ち時間 -1.5秒",
+    "ember": "攻撃 +15 / 敵のHP半分以下でさらに +6",
+    "ward": "被ダメージ -5 / 自分のHP半分以下で -9",
+    "dew": "近接攻撃で敵を倒すと HP回復 +9",
+}
+ATTACK_FORECAST_STIPPLE = "gray12"
+MELEE_FORECAST_CIRCLE = tuple(
+    (math.cos(math.tau * step / 64), math.sin(math.tau * step / 64))
+    for step in range(64)
+)
 ATTACK_FORECAST_COLORS = {
     "melee": "#ff8282",       # Red: melee
     "ranged": "#92baff",      # Blue: ordinary ranged attack
@@ -684,11 +718,16 @@ class DarkRuins2D:
         restart_message: str | None = None,
         preserve_progress: bool = False,
     ) -> None:
+        if not preserve_progress:
+            self.debug_mode = False
+            self.debug_invincible = False
+            self.debug_hitboxes = False
         progress = None
         if preserve_progress:
             progress = {
                 "relics": {relic.key for relic in self.relics if relic.collected},
                 "skill": self.skill,
+                "secondary_skill": self.secondary_skill,
                 "attack": self.attack,
                 "max_hp": self.max_hp,
                 "armor_bonus": self.armor_bonus,
@@ -723,8 +762,15 @@ class DarkRuins2D:
         self.armor_bonus = 0
         self.truth = 0
         self.skill = "none"
+        self.secondary_skill = "none"
+        self.technique_cd = 0.0
+        self.attack_shape = self._weapon_stats()[1:3]
+        self.technique_flash = False
+        self.disabled_altars: set[int] = set()
         self.message = restart_message or "遺跡を探索せよ。左クリック / F で攻撃。"
         self.message_until = time.perf_counter() + 5
+        self.story_queue: deque[tuple[str, str, float]] = deque()
+        self.story_time_left = 0.0
         self.attack_cd = self.dodge_time = self.dodge_cd = 0.0
         self.attack_flash = 0.0
         self.hurt_invincible = 0.0
@@ -734,7 +780,7 @@ class DarkRuins2D:
         self.interact_cd = 0.0
         self.game_over = False
         self.ending_message: str | None = None
-        self.next_dungeon_timer = 0.0
+        self.stairs_unlocked = False
         self.pending_revives: list[tuple[Enemy, float]] = []
         self.boss_summon_timer = 8.0
         self.boss_summon_index = 0
@@ -756,6 +802,8 @@ class DarkRuins2D:
         self.event_intro_until = time.perf_counter() + 4.0
 
         self.walls = self._make_walls()
+        if self.dungeon_number == 3:
+            self.walls.extend(BOSS_COVER)
         self.reachable_cells = self._reachable_cells(self.walls, door_open=False)
         self.ally_candidate_x, self.ally_candidate_y = self._random_open_position(30)
         self.relics = [
@@ -783,6 +831,7 @@ class DarkRuins2D:
             for relic in self.relics:
                 relic.collected = relic.key in progress["relics"]
             self.skill = progress["skill"]
+            self.secondary_skill = progress["secondary_skill"]
             self.attack = progress["attack"]
             self.max_hp = progress["max_hp"]
             self.hp = self.max_hp
@@ -854,8 +903,7 @@ class DarkRuins2D:
         protected = [
             (self.px, self.py),
             (stage(960), stage(1660)),  # shrine
-            (stage(960), stage(230)),   # exit
-            (stage(1110), stage(560)),  # inscription
+            ARENA_EXIT,
             (stage(960), stage(430)),   # boss
             (stage(960), stage(650)),   # sealed door
         ]
@@ -900,7 +948,7 @@ class DarkRuins2D:
         ]
         inside_targets = [
             (stage(960), stage(430)),   # boss
-            (stage(960), stage(230)),   # exit
+            ARENA_EXIT,
         ]
         outside_cells = self._reachable_cells(walls, door_open=False)
         inside_cells = self._reachable_cells(walls, door_open=True)
@@ -1139,6 +1187,11 @@ class DarkRuins2D:
         if key == "f2" and self.ui_mode in {"title", "playing", "paused"}:
             self._open_settings()
             return
+        if key in DEBUG_KEYS:
+            if self.ui_mode == "playing" and not self.game_over and key not in self.keys:
+                self._handle_debug_key(key)
+                self.keys.add(key)
+            return
         key = self.options.bindings.get(key, key)
         if self.ui_mode != "playing":
             self._handle_menu_key(key)
@@ -1149,7 +1202,8 @@ class DarkRuins2D:
             self._clear_input()
             return
         if self.game_over and key in {"r", "n"}:
-            self._restart(new_stage=key == "n")
+            if self.ending_message is None or not self.story_queue:
+                self._restart(new_stage=key == "n")
             return
         if key == "q" and key not in self.keys and not self.game_over and self.attack_cd == 0:
             names = tuple(WEAPONS)
@@ -1164,15 +1218,52 @@ class DarkRuins2D:
             self._say(f"仲間への指示：{ALLY_COMMANDS[self.ally_command]}")
         if key == "v" and key not in self.keys and not self.game_over:
             self._use_potion()
+        first_press = key not in self.keys
         self.keys.add(key)
+        if key == "g" and first_press:
+            self._attack(technique=True)
         if key == "space":
             self.dodge_input_until = time.perf_counter() + INPUT_BUFFER_SECONDS
         if key in {"f", "return"}:
             self._attack()
         elif key in {"1", "2", "3", "4", "5", "6", "7", "8", "9"}:
-            self._select_skill(key)
+            if first_press and not self.game_over:
+                self._select_skill(key, secondary="x" in self.keys)
         elif key == "escape":
             self.root.destroy()
+
+    def _handle_debug_key(self, key: str) -> None:
+        if key == "f3":
+            self.debug_mode = not self.debug_mode
+            if not self.debug_mode:
+                self.debug_invincible = False
+                self.debug_hitboxes = False
+            return
+        if not self.debug_mode:
+            return
+        if key == "f4":
+            self.debug_invincible = not self.debug_invincible
+        elif key == "f5":
+            self.hp = self.max_hp
+            self.hurt_invincible = 0.0
+            self.attack_cd = self.dodge_cd = self.technique_cd = 0.0
+            self._say("デバッグ：HPとクールタイムを回復した。")
+        elif key == "f6":
+            if not any(enemy.boss and enemy.hp > 0 for enemy in self.enemies):
+                self._say("デバッグ：この遺跡の守護者は撃破済み。")
+                return
+            if self.boss_gate_locked:
+                return
+            self.door_open = True
+            self.px, self.py = stage(960), stage(580)
+            self._update_boss_gate()
+        elif key == "f7":
+            if self.dungeon_number < 3:
+                self._reset_game(restart_message="デバッグ：次の遺跡へ移動した。", preserve_progress=True)
+            else:
+                self._say("デバッグ：第3遺跡は最終階層。")
+        elif key == "f8":
+            self.debug_hitboxes = not self.debug_hitboxes
 
     def _handle_menu_key(self, key: str) -> None:
         if self.ui_mode == "help":
@@ -1273,17 +1364,22 @@ class DarkRuins2D:
         color = ATTACK_FORECAST_COLORS.get(kind, "#d5d9e2")
         if kind == "melee":
             radius = enemy.radius + (130 if enemy.boss else 55)
-            self.canvas.create_oval(sx(enemy.x-radius), sy(enemy.y-radius),
-                                    sx(enemy.x+radius), sy(enemy.y+radius),
-                                    fill=color, stipple="gray12", outline="", width=1)
+            # Tk on Windows can ignore stipple on ovals; polygon fills support it.
+            points = [
+                (sx(enemy.x + dx * radius), sy(enemy.y + dy * radius))
+                for dx, dy in MELEE_FORECAST_CIRCLE
+            ]
+            self.canvas.create_polygon(
+                points, fill=color, stipple=ATTACK_FORECAST_STIPPLE, outline="",
+            )
         elif kind in {"ranged", "charge"}:
             angle = math.atan2(enemy.aim_y-enemy.y, enemy.aim_x-enemy.x)
-            length = 264 if kind == "charge" else 330 * 1.25
+            length = 264 if kind == "charge" else RANGED_ENEMY_ATTACK_RANGE
             self.canvas.create_line(sx(enemy.x), sy(enemy.y),
                                     sx(enemy.x+math.cos(angle)*length), sy(enemy.y+math.sin(angle)*length),
                                     fill=color,
                                     width=enemy.radius*2 if kind == "charge" else 16,
-                                    stipple="gray12", arrow="last")
+                                    stipple=ATTACK_FORECAST_STIPPLE, arrow="last")
         else:
             factory = {"boss_fan": create_fan, "boss_ring": create_ring,
                        "boss_lance": create_lance, "boss_spiral": create_spiral,
@@ -1299,7 +1395,7 @@ class DarkRuins2D:
                     self.canvas.create_line(sx(shot.x), sy(shot.y),
                                             sx(shot.x+shot.vx*length), sy(shot.y+shot.vy*length),
                                             fill=color,
-                                            width=shot.radius*2, stipple="gray12", arrow="last")
+                                            width=shot.radius*2, stipple=ATTACK_FORECAST_STIPPLE, arrow="last")
         label = "（初期方向・発射後に旋回）" if kind == "boss_spiral" else ""
         self.canvas.create_text(sx(enemy.x), sy(enemy.y)-enemy.radius-48,
                                 text=f"発動まで {enemy.windup:.1f}秒{label}", fill=color)
@@ -1340,7 +1436,7 @@ class DarkRuins2D:
 
         def apply():
             keys = [value.get() for value in entries.values()]
-            reserved = {"w", "a", "s", "d", "up", "down", "left", "right", "escape", "p", "f2", "return", "r", "n", *map(str, range(1, 10))}
+            reserved = {"w", "a", "s", "d", "up", "down", "left", "right", "escape", "p", "f2", "return", "r", "n", "g", "x", *DEBUG_KEYS, *map(str, range(1, 10))}
             if len(set(keys)) != len(keys) or any(k in reserved for k in keys):
                 messagebox.showerror("キー割り当て", "キーの重複、移動・メニュー用キーは使用できません。", parent=dialog)
                 return
@@ -1386,7 +1482,7 @@ class DarkRuins2D:
 
     def _key_up(self, event: tk.Event) -> None:
         key = event.keysym.lower()
-        self.keys.discard(self.options.bindings.get(key, key))
+        self.keys.discard(key if key in DEBUG_KEYS else self.options.bindings.get(key, key))
 
     def _clear_input(self) -> None:
         self.keys.clear()
@@ -1478,27 +1574,21 @@ class DarkRuins2D:
                 self._update(step)
                 if generation != getattr(self, "stage_seed", None):
                     break
+            elif self.ui_mode == "playing" and self.ending_message is not None:
+                self._update_story(step)
             self._update_effects(step)
         self._draw()
         elapsed = time.perf_counter() - now
         self.root.after(max(1, math.ceil((1 / 60 - elapsed) * 1000)), self._loop)
 
     def _update(self, dt: float) -> None:
-        if self.next_dungeon_timer > 0:
-            self.next_dungeon_timer = max(0.0, self.next_dungeon_timer - dt)
-            if self.next_dungeon_timer == 0:
-                self._reset_game(
-                    restart_message=(
-                        f"第{self.dungeon_number + 1}遺跡へ進んだ。"
-                        "遺物とミラを引き継いで探索を続けよう。"
-                    ),
-                    preserve_progress=True,
-                )
-                return
+        self._update_story(dt)
         self.hurt_invincible = max(0.0, self.hurt_invincible - dt)
         self.interact_cd = max(0.0, self.interact_cd - dt)
 
         self._update_player_input(dt)
+        if self.ending_message is not None:
+            return
 
         self._update_boss_gate()
         self._collect_relics()
@@ -1507,14 +1597,17 @@ class DarkRuins2D:
         self._interact()
         self._update_ally(dt)
         self._update_ally_bolts(dt)
+        if self.ending_message is not None:
+            return
         self._update_enemies(dt)
         self._update_projectiles(dt)
-        self._check_ending()
+        self._check_stairs()
 
     def _update_player_input(self, dt: float) -> None:
         """Poll held attack keys each frame, including during hit-stop."""
         self.ally_shield_cd = max(0.0, self.ally_shield_cd - dt)
         self.attack_cd = max(0.0, self.attack_cd - dt)
+        self.technique_cd = max(0.0, getattr(self, "technique_cd", 0.0) - dt)
         self.attack_flash = max(0.0, self.attack_flash - dt)
         self.perfect_dodge_boost = max(0.0, getattr(self, "perfect_dodge_boost", 0.0) - dt)
         self.attack_potion_time = max(0.0, getattr(self, "attack_potion_time", 0.0) - dt)
@@ -1546,7 +1639,7 @@ class DarkRuins2D:
                 (cursor_dx / length, cursor_dy / length) if length > 1 else self.facing
             )
             self.dodge_time = DODGE_DURATION
-            self.dodge_cd = DODGE_COOLDOWN - (3 if getattr(self, "skill", "none") == "wing" else 0)
+            self.dodge_cd = DODGE_COOLDOWN - 3 * self._relic_strength("wing")
             self.perfect_dodge_awarded = False
             if not getattr(self, "hurt_invincible", 0.0) and self._imminent_dodge_threat():
                 self._award_perfect_dodge()
@@ -1647,7 +1740,12 @@ class DarkRuins2D:
                 companion.y = self.py - 35
                 companion.path.clear()
             self._play_sound("warning")
-            self._say("ボス部屋の入口が封鎖された。守護者を倒せ！", 2.4)
+            hint = {
+                1: "斬撃をかわし、隙ができた守護者の盾を攻撃しよう。",
+                2: "左右の祭壇を調べると、守護者の盾を弱められる。",
+                3: "光の波が来たら、石柱の陰へ！",
+            }[self.dungeon_number]
+            self._say(hint, 4.0)
 
     def _line_blocked(
         self,
@@ -1678,6 +1776,12 @@ class DarkRuins2D:
                     flash_color="#fff0a6", flash_duration=0.16,
                 )
                 self.truth += relic.truth
+                if relic.key == "lantern" and self.dungeon_number == 1:
+                    self._queue_story(
+                        "灯火の小瓶に残った声",
+                        "「急いで、広間の奥へ！ 子どもを先に通して！」\n小瓶が灯ると、封印扉の向こうから声がした。",
+                        5.5,
+                    )
                 if relic.key == "blade":
                     self.attack += 12
                 if relic.key == "heart":
@@ -1685,6 +1789,12 @@ class DarkRuins2D:
                 if relic.key == "chalice":
                     self.max_hp += 30
                     self.hp += 30
+                    if self.dungeon_number == 2:
+                        self._queue_story(
+                            "命脈の聖杯に残った声",
+                            "「一口ずつでいい。みんなの分がある。\n歩けるようになったら、星の印がある扉まで行こう」",
+                            5.5,
+                        )
                 if relic.key == "gauntlet":
                     self.attack += 16
                 if relic.key == "wing":
@@ -1693,6 +1803,11 @@ class DarkRuins2D:
                     self.attack += 24
                 if relic.key == "ward":
                     self.armor_bonus += 8
+                    self._queue_story(
+                        "古王の護符に残った記憶",
+                        "「星見の間を封じよ。中に残る者の記憶は、護符に収める」\n命令書には、見覚えのある署名があった。",
+                        6.0,
+                    )
                 if relic.key == "dew":
                     self.max_hp += 50
                     self.hp += 50
@@ -1705,6 +1820,8 @@ class DarkRuins2D:
         if "e" not in self.keys or self.interact_cd:
             return
         self.interact_cd = 0.6
+        if self._deactivate_boss_altar():
+            return
         if self._distance(self.px, self.py, stage(960), stage(1660)) < 90:
             self.hp = self.max_hp
             self._spawn_visual_effect(
@@ -1713,10 +1830,20 @@ class DarkRuins2D:
                 flash_color="#b9efff", flash_duration=0.2,
             )
             self._say("壊れた祠の光が傷を癒やした。")
-        elif self._has("lantern") and not self.inscription_found and self._distance(self.px, self.py, stage(1110), stage(560)) < 75:
+        elif (
+            self.dungeon_number == 1
+            and self._has("lantern")
+            and not self.inscription_found
+            and self._distance(self.px, self.py, *INSCRIPTION_POSITION) < 75
+        ):
             self.inscription_found = True
             self.truth += 1
             self._say("隠された碑文を発見した。真相度が上昇。")
+            self._queue_story(
+                "隠された碑文",
+                "「王命により、避難民を広間に留め置く。\n最後の一人が入ったら、内側から扉を封じよ」",
+                6.0,
+            )
         else:
             chest = self._nearby_chest()
             if chest is not None:
@@ -1724,6 +1851,31 @@ class DarkRuins2D:
                 self.potions[chest.potion] += 1
                 self._spawn_visual_effect(chest.x, chest.y, "#ffd581", 12, 55, "#fff0b0", 0.08)
                 self._say(f"宝箱から{POTION_NAMES[chest.potion]}を入手した。")
+
+    def _deactivate_boss_altar(self) -> bool:
+        if self.dungeon_number != 2 or not self.boss_gate_locked:
+            return False
+        for index, (x, y) in enumerate(BOSS_ALTARS):
+            if (index in self.disabled_altars or self._distance(self.px, self.py, x, y) > 65
+                    or self._line_blocked(self.px, self.py, x, y)):
+                continue
+            self.disabled_altars.add(index)
+            for enemy in self.enemies:
+                if enemy.boss:
+                    # Each altar removes one quarter of the original shield.
+                    loss = enemy.max_shield // (5 - len(self.disabled_altars))
+                    enemy.max_shield -= loss
+                    enemy.shield = max(0, enemy.shield - loss)
+            self._spawn_visual_effect(x, y, "#a9dcff", 16, 75, "#d5efff", 0.14)
+            self._say(f"祭壇を停止した。守護者のシールドが弱まった（{len(self.disabled_altars)}/2）。")
+            if len(self.disabled_altars) == 1:
+                self._queue_story(
+                    "祭壇に残った声",
+                    "「みんな先へ。ここは私が守る。\n戻ってくる者が通れるよう、扉は開けておいてくれ」",
+                    5.5,
+                )
+            return True
+        return False
 
     def _nearby_chest(self) -> TreasureChest | None:
         return next((
@@ -1787,6 +1939,24 @@ class DarkRuins2D:
             self.has_ally = True
             self.truth += 1
             self._say(f"{joined_name}が仲間になった。")
+            if joined_name == "ミラ":
+                self._queue_story(
+                    "ミラ",
+                    "「封印扉を見てきたんだけど、鍵穴がこっち側にないの。\nいったい誰が、あの扉を閉めたんだろう？」",
+                    5.5,
+                )
+            elif joined_name == "灰騎士レオン":
+                self._queue_story(
+                    "灰騎士レオン",
+                    "「あの夜、私はここの見張りだった。\n避難してきた子に水を取りに行くと約束した。だが、戻ると誰もいなかった」",
+                    6.5,
+                )
+            elif joined_name == "星詠みノア":
+                self._queue_story(
+                    "星詠みノア",
+                    "「子どもたちは星見の間の裏口から逃がしたわ。\nでも、残った人たちの声は今もこの部屋から聞こえる」",
+                    6.0,
+                )
         if not self.has_ally:
             return
         companions = [self.companions[name] for name in sorted(self.companions)]
@@ -2092,7 +2262,7 @@ class DarkRuins2D:
                     windup *= 0.8
                 self._start_enemy_attack(enemy, attack_type, windup)
                 continue
-            elif (enemy.ranged and 150 < distance < 520 and not enemy.cooldown
+            elif (enemy.ranged and 150 < distance < RANGED_ENEMY_ATTACK_RANGE and not enemy.cooldown
                   and (not grouped or not self._line_blocked(enemy.x, enemy.y, self.px, self.py))):
                 self._start_enemy_attack(enemy, "ranged", 0.58)
                 continue
@@ -2100,7 +2270,12 @@ class DarkRuins2D:
                 target = self._squad_movement_target(enemy, frontline, distance)
                 if target is not None:
                     self._move_enemy_toward(enemy, *target, dt, slide=True)
-            elif distance < 360 and distance and (not enemy.ranged or distance > 230):
+            elif enemy.ranged:
+                if 230 < distance < RANGED_ENEMY_SIGHT_RANGE and (
+                    distance < 360 or not self._line_blocked(enemy.x, enemy.y, self.px, self.py)
+                ):
+                    self._move_enemy_toward(enemy, self.px, self.py, dt)
+            elif 0 < distance < 360:
                 self._move_enemy_toward(enemy, self.px, self.py, dt)
             distance = self._distance(self.px, self.py, enemy.x, enemy.y)
             # The boss cleave covers the player's melee range.  Previously the
@@ -2120,7 +2295,7 @@ class DarkRuins2D:
                 squads.setdefault(enemy.squad_id, []).append(enemy)
         active = {}
         for squad_id, members in squads.items():
-            if any(self._distance(member.x, member.y, self.px, self.py) < (520 if member.ranged else 420)
+            if any(self._distance(member.x, member.y, self.px, self.py) < (RANGED_ENEMY_SIGHT_RANGE if member.ranged else 420)
                    and not self._line_blocked(member.x, member.y, self.px, self.py)
                    for member in members):
                 frontline = [member for member in members if member.behavior != "healer" and not member.ranged]
@@ -2322,17 +2497,17 @@ class DarkRuins2D:
                     and self.hurt_invincible <= 0):
                 self._award_perfect_dodge()
             return
-        if self.hurt_invincible > 0:
+        if self.hurt_invincible > 0 or getattr(self, "debug_invincible", False):
             return
         guard = (
             (5 if self.has_ally else 0)
             + (3 if "灰騎士レオン" in self.allies else 0)
             + self.armor_bonus
-            + (4 if self.skill == "lantern" else 0)
-            + (7 if self.skill == "wing" else 0)
+            + self._relic_amount("lantern", 4)
+            + self._relic_amount("wing", 7)
         )
-        if self.skill == "ward":
-            guard += 18 if self.hp * 2 <= self.max_hp else 10
+        if self._relic_strength("ward"):
+            guard += self._relic_amount("ward", 18 if self.hp * 2 <= self.max_hp else 10)
         base_damage = round(base_damage * getattr(self, "options", GameOptions()).damage_multiplier)
         damage = max(2, base_damage - guard)
         absorbed = min(self.player_shield, damage)
@@ -2365,16 +2540,18 @@ class DarkRuins2D:
         return shield_damage, hp_damage
 
     def _fire_projectile(self, enemy: Enemy, target_x: float, target_y: float) -> None:
-        speed = 330.0
+        speed = RANGED_ENEMY_PROJECTILE_SPEED
         distance = max(1.0, self._distance(enemy.x, enemy.y, target_x, target_y))
         dx = (target_x - enemy.x) / distance
         dy = (target_y - enemy.y) / distance
+        muzzle_offset = enemy.radius + 10
         self.projectiles.append(Projectile(
-            enemy.x + dx * (enemy.radius + 10),
-            enemy.y + dy * (enemy.radius + 10),
+            enemy.x + dx * muzzle_offset,
+            enemy.y + dy * muzzle_offset,
             dx * speed,
             dy * speed,
             enemy.damage,
+            life=(RANGED_ENEMY_ATTACK_RANGE - muzzle_offset) / speed,
         ))
 
     def _fire_boss_volley(self, enemy: Enemy, target_x: float, target_y: float) -> None:
@@ -2398,7 +2575,8 @@ class DarkRuins2D:
 
     def _fire_boss_wave(self, enemy: Enemy, target_x: float, target_y: float) -> None:
         self.projectiles.extend(create_wave(enemy, target_x, target_y))
-        self._say("守護者が光の波を放った！ 隙間を抜けろ！", 1.2)
+        hint = "石柱の陰へ！" if self.dungeon_number == 3 else "隙間を抜けろ！"
+        self._say(f"守護者が光の波を放った！ {hint}", 1.2)
 
     def _separate_enemies(self) -> None:
         """Push overlapping enemies apart without moving them through walls."""
@@ -2590,29 +2768,50 @@ class DarkRuins2D:
             if ring.life <= 0:
                 self.light_rings.remove(ring)
 
-    def _attack(self) -> None:
+    def _attack(self, *, technique: bool = False) -> None:
         if self.game_over:
             return
         if self.attack_cd:
-            self.attack_input_until = time.perf_counter() + INPUT_BUFFER_SECONDS
+            if not technique:
+                self.attack_input_until = time.perf_counter() + INPUT_BUFFER_SECONDS
             return
+        weapon = getattr(self, "weapon", "sword")
+        multiplier = 1.0
+        reach, half_angle = self._weapon_stats()[1:3]
+        if technique:
+            if self.technique_cd:
+                return
+            if weapon == "sword" and self.perfect_dodge_boost <= 0:
+                self._say("踏み込み斬りは直前回避から3秒以内に使える。")
+                return
+            name, self.technique_cd, reach, half_angle, multiplier = WEAPON_TECHNIQUES[weapon]
+            self._say(name + "！")
         self.attack_input_until = 0.0
         self._aim_at_cursor()
         self.attack_direction = self.facing
-        self.attack_cd = self._weapon_stats()[3]
-        if getattr(self, "skill", "none") == "blade":
-            self.attack_cd *= 0.8
+        if technique and weapon == "sword":
+            fx, fy = self.attack_direction
+            lunge = 75.0
+            for enemy in self.enemies:
+                dx, dy = enemy.x - self.px, enemy.y - self.py
+                forward = dx * fx + dy * fy
+                if forward >= 0 and abs(dx * fy - dy * fx) < PLAYER_RADIUS + enemy.radius:
+                    lunge = min(lunge, max(0.0, forward - enemy.radius - PLAYER_RADIUS))
+            self._move_player(fx * lunge, fy * lunge)
+        self.attack_shape = reach, half_angle
+        self.technique_flash = technique
+        self.attack_cd = self._weapon_stats()[3] * (1 - 0.2 * self._relic_strength("blade"))
         self.attack_flash = PLAYER_ATTACK_ANIMATION_DURATION
-        if "blood_price" in getattr(self, "stage_events", ()):
+        if "blood_price" in getattr(self, "stage_events", ()) and not getattr(self, "debug_invincible", False):
             self.hp = max(1, self.hp - 2)
-        candidates = [enemy for enemy in self.enemies if self._in_attack_sector(enemy)
+        candidates = [enemy for enemy in self.enemies if self._in_attack_sector(enemy, reach, half_angle)
                       and not self._line_blocked(self.px, self.py, enemy.x, enemy.y, 5)]
         if not candidates:
             self.perfect_dodge_boost = 0.0
             self._play_sound("swing")
-            self._say("剣は空を切った。")
+            self._say("攻撃は空を切った。")
             return
-        self._swing_multiplier = 1.5 if getattr(self, "perfect_dodge_boost", 0.0) > 0 else 1.0
+        self._swing_multiplier = multiplier * (1.5 if getattr(self, "perfect_dodge_boost", 0.0) > 0 else 1.0)
         self.perfect_dodge_boost = 0.0
         # Resolve cover for the whole swing before any knockback or deaths change it.
         hits = [(enemy, self._intercepting_shield(self.px, self.py, enemy.x, enemy.y, enemy))
@@ -2620,7 +2819,10 @@ class DarkRuins2D:
         try:
             for enemy, guard_hit in hits:
                 if guard_hit is None:
-                    self._hit_enemy(enemy)
+                    if technique and weapon == "axe":
+                        self._hit_enemy(enemy, break_guard=True)
+                    else:
+                        self._hit_enemy(enemy)
             guard_hit = next((point for _, point in hits if point is not None), None)
             if guard_hit is not None:
                 self._show_shield_block(guard_hit)
@@ -2628,17 +2830,23 @@ class DarkRuins2D:
             self._swing_multiplier = 1.0
         self._remove_dead()
 
-    def _in_attack_sector(self, enemy: Enemy) -> bool:
+    def _in_attack_sector(
+        self, enemy: Enemy, reach: float | None = None, half_angle: float | None = None,
+    ) -> bool:
         """Test the enemy circle against the entire filled attack sector."""
+        if reach is None:
+            reach = self._weapon_stats()[1]
+        if half_angle is None:
+            half_angle = self._weapon_stats()[2]
         dx, dy = enemy.x - self.px, enemy.y - self.py
         distance = math.hypot(dx, dy)
         angle = math.atan2(dy, dx) - math.atan2(self.attack_direction[1], self.attack_direction[0])
         angle = abs((angle + math.pi) % math.tau - math.pi)
-        if angle <= self._weapon_stats()[2]:
-            return distance <= self._weapon_stats()[1] + enemy.radius
+        if angle <= half_angle:
+            return distance <= reach + enemy.radius
         # Outside the angle, overlap with either radial edge still counts.
-        delta = angle - self._weapon_stats()[2]
-        along = min(self._weapon_stats()[1], max(0.0, distance * math.cos(delta)))
+        delta = angle - half_angle
+        along = min(reach, max(0.0, distance * math.cos(delta)))
         separation = math.hypot(distance * math.cos(delta) - along,
                                 distance * math.sin(delta))
         return separation <= enemy.radius
@@ -2707,27 +2915,33 @@ class DarkRuins2D:
         self._spawn_visual_effect(*point, TANK_SHIELD_COLOR, 6, 28, "#d8f2ff", 0.03)
         self._say("盾の廃騎士が奥の敵への攻撃を防いだ！", 1.2)
 
-    def _hit_enemy(self, enemy: Enemy) -> None:
+    def _hit_enemy(self, enemy: Enemy, *, break_guard: bool = False) -> None:
         """Apply one melee hit to an enemy overlapping the attack sector."""
-        skill_damage = {
-            "blade": 10,
-            "dark": 18,
-            "gauntlet": 22,
-            "ember": 30,
-        }.get(self.skill, 0)
-        if self.skill == "ember" and enemy.hp * 2 <= enemy.max_hp:
-            skill_damage += 12
+        skill_damage = (
+            self._relic_amount("blade", 10)
+            + self._relic_amount("dark", 18)
+            + self._relic_amount("gauntlet", 22)
+            + self._relic_amount("ember", 42 if enemy.hp * 2 <= enemy.max_hp else 30)
+        )
         potion_bonus = ATTACK_POTION_BONUS if getattr(self, "attack_potion_time", 0) > 0 else 0
         damage = round((self.attack + skill_damage + potion_bonus) * self._weapon_stats()[4])
-        if self._tank_shield_active(enemy) and self._shield_faces(enemy, self.px, self.py):
-            damage = max(1, round(damage * 0.35))
-        if self.skill == "lantern" and ("影" in enemy.name or enemy.boss):
-            damage += 8
+        if self._tank_shield_active(enemy):
+            if break_guard:
+                enemy.shield_disabled_time = 3.0
+            elif self._shield_faces(enemy, self.px, self.py):
+                damage = max(1, round(damage * 0.35))
+        if "影" in enemy.name or enemy.boss:
+            damage += self._relic_amount("lantern", 8)
         if "blood_price" in getattr(self, "stage_events", ()):
             damage = round(damage * 1.25)
         damage = round(damage * getattr(self, "_swing_multiplier", 1.0))
         previous_hp = enemy.hp
+        shield_bonus = 0
+        if break_guard or self._boss_guard_open(enemy):
+            shield_bonus = min(enemy.shield, damage // 2)
+            enemy.shield -= shield_bonus
         shield_damage, hp_damage = self._damage_enemy(enemy, damage)
+        shield_damage += shield_bonus
         dx, dy = enemy.x - self.px, enemy.y - self.py
         hit_distance = max(1.0, math.hypot(dx, dy))
         knockback = 12 if enemy.boss else 28
@@ -2735,9 +2949,10 @@ class DarkRuins2D:
         enemy_y = enemy.y + dy / hit_distance * knockback
         if not self._enemy_position_blocked(enemy, enemy_x, enemy_y):
             enemy.x, enemy.y = enemy_x, enemy_y
-            if self.skill == "gauntlet" and not enemy.boss:
-                enemy_x += dx / hit_distance * 18
-                enemy_y += dy / hit_distance * 18
+            extra_knockback = self._relic_amount("gauntlet", 18)
+            if extra_knockback and not enemy.boss:
+                enemy_x += dx / hit_distance * extra_knockback
+                enemy_y += dy / hit_distance * extra_knockback
                 if not self._enemy_position_blocked(enemy, enemy_x, enemy_y):
                     enemy.x, enemy.y = enemy_x, enemy_y
         self.hit_stop_time = 0.065 if enemy.boss else 0.045
@@ -2746,13 +2961,13 @@ class DarkRuins2D:
         self._spawn_visual_effect(
             enemy.x, enemy.y, "#ffe39a", 7, 34, "#fff1bf", 0.04,
         )
-        if self.skill == "dark" and hp_damage > 0:
+        healing = self._relic_amount("chalice", 5)
+        if hp_damage > 0:
             drained = min(10, max(1, min(hp_damage, previous_hp) * 15 // 100))
-            self.hp = min(self.max_hp, self.hp + drained)
-        elif self.skill == "chalice":
-            self.hp = min(self.max_hp, self.hp + 5)
-        elif self.skill == "dew" and previous_hp > 0 and enemy.hp == 0:
-            self.hp = min(self.max_hp, self.hp + 18)
+            healing += self._relic_amount("dark", drained)
+        if previous_hp > 0 and enemy.hp == 0:
+            healing += self._relic_amount("dew", 18)
+        self.hp = min(self.max_hp, self.hp + healing)
         damage_messages = []
         if shield_damage:
             damage_messages.append(f"シールドに{shield_damage}")
@@ -2782,12 +2997,43 @@ class DarkRuins2D:
         if boss_defeated and not any(enemy.boss for enemy in self.enemies):
             self.boss_gate_locked = False
             if self.dungeon_number >= 3:
+                self._queue_story(
+                    "王国の守護者",
+                    "「子どもたちは夜明け前に逃げた。\n扉の奥から聞こえるのは、あの日ここに残った人たちの声だ」",
+                    6.0,
+                )
                 self._complete_game()
             else:
-                self.next_dungeon_timer = 1.0
-                self._say("王国の守護者を倒した。次の遺跡へ進む……", 1.0)
+                self.stairs_unlocked = True
+                self._say("王国の守護者を倒した。部屋の奥にある階段へ進もう。", 5.0)
+                if self.dungeon_number == 1:
+                    self._queue_story(
+                        "王国の守護者",
+                        "「まだ、中に人がいる。広間の奥だ……頼む、捜してくれ」",
+                        5.0,
+                    )
+                else:
+                    self._queue_story(
+                        "王国の守護者",
+                        "「避難民は星見の間へ通した。奥の階段を降りろ。\nあの夜、扉の向こうで何が起きたか……星詠みなら知っている」",
+                        6.0,
+                    )
 
-    def _select_skill(self, number: str) -> None:
+    def _boss_guard_open(self, enemy: Enemy) -> bool:
+        return (
+            enemy.boss and getattr(self, "boss_gate_locked", False) and self.dungeon_number == 1
+            and enemy.attack_pose == "melee" and enemy.cooldown > 0 and enemy.windup == 0
+        )
+
+    def _relic_strength(self, skill: str) -> float:
+        if getattr(self, "skill", "none") == skill:
+            return 1.0
+        return 0.5 if getattr(self, "secondary_skill", "none") == skill else 0.0
+
+    def _relic_amount(self, skill: str, amount: int) -> int:
+        return math.floor(amount * self._relic_strength(skill) + 0.5)
+
+    def _select_skill(self, number: str, *, secondary: bool = False) -> None:
         skill, relic, name = {
             "1": ("blade", "blade", "灰刃"),
             "2": ("lantern", "lantern", "灯火"),
@@ -2801,11 +3047,23 @@ class DarkRuins2D:
         }[number]
         if not self._has(relic):
             self._say("その遺物はまだ見つけていない。")
+            return
+        if secondary:
+            if self.skill == skill:
+                self._say("主遺物と同じ遺物は副枠に装備できない。")
+            elif self.secondary_skill == skill:
+                self.secondary_skill = "none"
+                self._say("副遺物を外した。")
+            else:
+                self.secondary_skill = skill
+                self._say(f"副遺物に{name}を装備した。")
         else:
+            if self.secondary_skill == skill:
+                self.secondary_skill = self.skill
             self.skill = skill
             self._say(name + "に切り替えた。")
 
-    def _equipped_relic_info(self) -> tuple[str, str, str, str]:
+    def _equipped_relic_info(self, skill: str | None = None) -> tuple[str, str, str, str]:
         """Return the HUD label, effect, color, and shortcut of the active relic."""
         return {
             "blade": ("灰刃の欠片", "攻撃 +10 / 攻撃間隔 -20%", "#ef6246", "1"),
@@ -2818,27 +3076,31 @@ class DarkRuins2D:
             "ward": ("古王の護符", "被ダメージ -10 / 自分のHP半分以下で -18", "#9e8bd8", "8"),
             "dew": ("月雫の宝珠", "近接攻撃で敵を倒すと HP回復 +18", "#75c8ef", "9"),
             "none": ("未装備", "数字キーで入手済みの遺物を装備", "#777f91", "-")
-        }.get(self.skill, (self.skill, "効果不明", "#777f91", "-"))
+        }[self.skill if skill is None else skill]
 
-    def _check_ending(self) -> None:
-        if self.next_dungeon_timer > 0:
+    def _check_stairs(self) -> None:
+        if self.game_over or not self.stairs_unlocked or self.story_queue:
             return
-        boss_alive = any(e.boss for e in self.enemies)
-        if not boss_alive and self._distance(self.px, self.py, stage(960), stage(230)) < 80:
-            self._complete_game()
+        if self._distance(self.px, self.py, *ARENA_EXIT) > PLAYER_RADIUS + STAIR_RADIUS:
+            return
+        message = f"第{self.dungeon_number + 1}遺跡へ進んだ。"
+        if self.dungeon_number == 1:
+            message += "守護者が残した言葉を手がかりに、避難民の行方を探そう。"
+        else:
+            message += "星見の間を探し、避難民の行方を確かめよう。"
+        self._reset_game(restart_message=message, preserve_progress=True)
 
     def _complete_game(self) -> None:
         """Finish the run and show the ending after the final boss falls."""
         self.game_over = True
-        self.next_dungeon_timer = 0.0
         if self.truth >= 6:
-            ending = "真相エンド：灰の夜の真実と自らの罪を受け入れ、王国の記憶を解放した。"
+            ending = "真相エンド\n封印の命令書に署名したのは自分だった。あなたは閉じ込めた人々の名を読み上げ、星見の間に残る記憶を解き放った。"
         elif self.truth >= 4:
-            ending = "断片エンド：自分が王国崩壊に関わった記憶を取り戻したが、全貌は闇に残った。"
+            ending = "断片エンド\n星見の間の扉を閉める自分の手が見えた。あなたは聞き取れた名前を書き留めた。封印を命じた理由は思い出せなかった。"
         else:
-            ending = "通常エンド：真実を知らぬまま、灰の王国を脱出した。"
+            ending = "通常エンド\nあなたは子どもたちが通った裏口から外に出た。朝の光の中で扉を振り返ると、奥から聞こえていた声は途切れていた。"
         self.ending_message = ending
-        self._say("GAME CLEAR！ " + ending + "  " + self._end_options(), 999)
+        self._say("王国の守護者を倒した。")
 
     # ------------------------------------------------------------------
     # Rendering
@@ -2923,18 +3185,27 @@ class DarkRuins2D:
         landmark_x, landmark_y = sx(stage(960)), sy(stage(1660))
         item = self._draw_landmark("shrine", landmark_x, landmark_y, 34, "#4b80ad", "祠")
         landmark_sprites.append((landmark_x, landmark_y, item))
-        exit_label = "階段" if self.dungeon_number in (1, 2) else "出口"
-        item = self._draw_landmark(
-            "stairs" if self.dungeon_number in (1, 2) else "exit",
-            sx(stage(960)), sy(stage(230)), 38, "#208c70", exit_label,
-        )
-        if self.dungeon_number >= 3:
-            landmark_sprites.append((sx(stage(960)), sy(stage(230)), item))
-        self._draw_marker(sx(stage(1110)), sy(stage(560)), 23, "#ad8b41" if self.inscription_found else "#292932", "碑文")
+        exit_x, exit_y = ARENA_EXIT
+        if self.dungeon_number < 3:
+            label = "次の遺跡への階段" if self.stairs_unlocked else "階段（封鎖中）"
+            self._draw_landmark("stairs", sx(exit_x), sy(exit_y), STAIR_RADIUS, "#208c70", label)
+        else:
+            item = self._draw_landmark("exit", sx(exit_x), sy(exit_y), STAIR_RADIUS, "#208c70", "出口")
+            landmark_sprites.append((sx(exit_x), sy(exit_y), item))
+        if self.dungeon_number == 1:
+            x, y = INSCRIPTION_POSITION
+            color = "#ad8b41" if self.inscription_found else "#292932"
+            self._draw_marker(sx(x), sy(y), 23, color, "碑文")
         if not self.door_open or self.boss_gate_locked:
             self.canvas.create_rectangle(sx(stage(760)), sy(stage(615)), sx(stage(1160)), sy(stage(685)), fill="#8f35ad", outline="#e3aaef", width=3)
             gate_label = "戦闘封鎖" if self.boss_gate_locked else "封印扉"
             self.canvas.create_text(sx(stage(960)), sy(stage(650)), text=gate_label, fill="white")
+        if self.dungeon_number == 2 and self.boss_gate_locked:
+            for index, (x, y) in enumerate(BOSS_ALTARS):
+                disabled = index in self.disabled_altars
+                action = self._action_key("e")
+                self._draw_marker(sx(x), sy(y), 24, "#555866" if disabled else "#a9dcff",
+                                  "停止済み" if disabled else f"[{action}] 祭壇")
 
         for projectile in self.projectiles:
             with self.canvas.group(("projectile", id(projectile))):
@@ -3036,6 +3307,11 @@ class DarkRuins2D:
                     actor_sprites.append((sx(enemy.x), sy(enemy.y), item))
                 else:
                     self._draw_actor(sx(enemy.x), sy(enemy.y), enemy.radius, enemy_color, enemy.name)
+                if self._boss_guard_open(enemy):
+                    self.canvas.create_text(
+                        sx(enemy.x), sy(enemy.y) - enemy.radius - 30,
+                        text="シールドの隙", fill="#ffe18a", font=("Yu Gothic UI", 10, "bold"),
+                    )
                 if self._tank_shield_active(enemy):
                     cx, cy = self._shield_center(enemy, enemy.guard_angle)
                     x, y, r = sx(cx), sy(cy), TANK_SHIELD_RADIUS
@@ -3138,13 +3414,14 @@ class DarkRuins2D:
         if not self.player_sprites:
             self.canvas.create_line(sx(self.px), sy(self.py), sx(self.px + fx * 42), sy(self.py + fy * 42), fill="#e8edf4", width=5)
         if self.attack_flash:
+            reach, half_angle = self.attack_shape
             attack_angle = -math.degrees(math.atan2(fy, fx))
             self.canvas.create_arc(
-                sx(self.px) - self._weapon_stats()[1], sy(self.py) - self._weapon_stats()[1],
-                sx(self.px) + self._weapon_stats()[1], sy(self.py) + self._weapon_stats()[1],
-                start=attack_angle - math.degrees(self._weapon_stats()[2]),
-                extent=math.degrees(self._weapon_stats()[2]) * 2,
-                style="arc", outline="#fff0a6", width=6,
+                sx(self.px) - reach, sy(self.py) - reach,
+                sx(self.px) + reach, sy(self.py) + reach,
+                start=attack_angle - math.degrees(half_angle),
+                extent=math.degrees(half_angle) * 2,
+                style="arc", outline="#9ae7ff" if self.technique_flash else "#fff0a6", width=6,
             )
         self._draw_effects(sx, sy, width, height)
         if self.player_shield > 0:
@@ -3157,14 +3434,20 @@ class DarkRuins2D:
             player_x - 6, player_y - 84, player_x + 6, player_y - 84,
             player_x, player_y - 77, fill="#63e6ff", outline="#101722",
         )
+        if self.debug_hitboxes:
+            self._draw_debug_hitboxes(sx, sy, width, height)
         if "fog" in self.stage_events:
             self._draw_fog(width, height, player_x, player_y)
         map_left, map_size = self._minimap_layout(width, height, player_x, player_y)
         self._draw_ui(width, height, player_x, player_y, map_left == MINIMAP_MARGIN)
         self._draw_minimap(map_left, map_size)
+        if self.debug_mode:
+            self._draw_debug_status(width, height)
         if time.perf_counter() < self.event_intro_until:
             self._draw_event_intro(width, height)
-        if self.ending_message is not None:
+        if self.story_queue and (not self.game_over or self.ending_message is not None):
+            self._draw_story(width, height)
+        elif self.ending_message is not None:
             self._draw_completion_overlay(width, height)
         if self.ui_mode == "paused":
             self._draw_pause_menu(width, height)
@@ -3252,6 +3535,8 @@ class DarkRuins2D:
         )
         controls = (
             "【基本操作】\n"
+            "F3：デバッグモード切替\n"
+            "G：武器固有技（剣は直前回避後）  X＋数字：副遺物\n"
             "移動　　　　WASD / 矢印キー\n"
             "向き　　　　マウスを動かした方向へ向く\n"
             "攻撃　　　　左クリック / F / Enter（カーソル方向へ攻撃）\n"
@@ -3267,7 +3552,7 @@ class DarkRuins2D:
             "ポーズ　　　P / Esc\n\n"
             "【冒険の目的】\n"
             "遺物を集めて封印を解き、仲間のミラと守護者を倒す。\n"
-            "守護者を倒した後、部屋上側の出口へ向かう。\n"
+            "第1・第2遺跡では守護者を倒し、部屋奥の階段に触れて先へ進む。\n"
             "遺物・仲間・碑文で真相度を集めると結末が変化する。\n"
             "追従：近くで支援 ／ 攻撃：敵に接近して攻撃優先\n"
             "護衛：近くを守り、プレイヤーに近い敵を優先。"
@@ -3443,8 +3728,10 @@ class DarkRuins2D:
         relic_name, relic_effect, relic_color, relic_key = self._equipped_relic_info()
         # Leave the upper-left corner clear for the player or the minimap.
         hud_bottom = minimap_on_left or (player_x < 450 and player_y < 230)
-        offset_y = height - 242 if hud_bottom else 0
-        self.canvas.create_rectangle(18, 18 + offset_y, 430, 215 + offset_y, fill="#090b11", outline="#454a58", width=2)
+        secondary_effect = SECONDARY_RELIC_EFFECTS.get(self.secondary_skill)
+        effect_row_height = 20 if secondary_effect else 0
+        offset_y = height - 284 - effect_row_height if hud_bottom else 0
+        self.canvas.create_rectangle(18, 18 + offset_y, 430, 257 + effect_row_height + offset_y, fill="#090b11", outline="#454a58", width=2)
         self.canvas.create_rectangle(34, 38 + offset_y, 254, 59 + offset_y, fill="#30141a", outline="")
         self.canvas.create_rectangle(34, 38 + offset_y, 34 + 220 * self.hp / self.max_hp, 59 + offset_y, fill="#b52c3b", outline="")
         self.canvas.create_text(144, 48 + offset_y, text=f"HP {self.hp}/{self.max_hp}", fill="white", font=("Yu Gothic UI", 11, "bold"))
@@ -3486,11 +3773,12 @@ class DarkRuins2D:
             fill="#8de7ff" if self.dodge_cd == 0 else "#c2a7db",
             font=("Yu Gothic UI", 10, "bold"),
         )
-        objective = (
-            f"第{self.dungeon_number}遺跡：守護者を倒す"
-            if self.door_open
-            else f"第{self.dungeon_number}遺跡：灯火の小瓶を探して封印を解く"
-        )
+        if self.stairs_unlocked:
+            objective = f"第{self.dungeon_number}遺跡：部屋の奥の階段に触れる"
+        elif self.door_open:
+            objective = f"第{self.dungeon_number}遺跡：守護者を倒す"
+        else:
+            objective = f"第{self.dungeon_number}遺跡：灯火の小瓶を探して封印を解く"
         self.canvas.create_text(34, 168 + offset_y, anchor="w", text=objective, fill="#9fc3e8", font=("Yu Gothic UI", 10))
         potion_status = (f"[{self._action_key('v')}] 回復薬 {self.potions['heal']}   攻撃薬 {self.potions['attack']}"
                          f"   盾封じ {self.potions['dispel']}")
@@ -3498,6 +3786,27 @@ class DarkRuins2D:
             potion_status += f"   強化{math.ceil(self.attack_potion_time)}秒"
         self.canvas.create_text(34, 193 + offset_y, anchor="w", text=potion_status,
                                 fill="#ffd581", font=("Yu Gothic UI", 10))
+        secondary_name, _, secondary_color, _ = self._equipped_relic_info(self.secondary_skill)
+        self.canvas.create_text(
+            34, 215 + offset_y, anchor="w", text=f"副遺物 [X＋数字]  {secondary_name}",
+            fill=secondary_color, font=("Yu Gothic UI", 10),
+        )
+        if secondary_effect:
+            self.canvas.create_text(
+                34, 235 + offset_y, anchor="w", text=secondary_effect,
+                fill="#e8e2d5", font=("Yu Gothic UI", 10),
+            )
+        technique_name = WEAPON_TECHNIQUES[self.weapon][0]
+        if self.technique_cd:
+            technique_status = f"{self.technique_cd:.1f}秒"
+        elif self.weapon == "sword" and not self.perfect_dodge_boost:
+            technique_status = "直前回避で解放"
+        else:
+            technique_status = "使用可"
+        self.canvas.create_text(
+            34, 238 + effect_row_height + offset_y, anchor="w", text=f"[G] {technique_name}  {technique_status}",
+            fill="#9ae7ff", font=("Yu Gothic UI", 10),
+        )
         event_rows = [STAGE_EVENTS[event] for event in self.stage_events]
         event_bottom = 16 + 28 * len(event_rows)
         self.canvas.create_rectangle(
@@ -3515,6 +3824,50 @@ class DarkRuins2D:
             message_top = 24 if hud_bottom else height - 72
             self.canvas.create_rectangle(180, message_top, width - 180, message_top + 48, fill="#090b11", outline="#72664d", width=2)
             self.canvas.create_text(width / 2, message_top + 24, text=self.message, fill="#f2d992", font=("Yu Gothic UI", 13, "bold"))
+
+    def _draw_story(self, width: int, height: int) -> None:
+        speaker, dialogue, _ = self.story_queue[0]
+        panel_width = min(650, width - 64)
+        left = (width - panel_width) / 2
+        top = height - 222
+        self.canvas.create_rectangle(
+            left, top, left + panel_width, top + 104,
+            fill="#14121a", outline="#b9a370", width=2,
+        )
+        self.canvas.create_text(
+            left + 20, top + 12, anchor="nw", text=speaker,
+            fill="#f2d992", font=("Yu Gothic UI", 11, "bold"),
+        )
+        self.canvas.create_text(
+            left + 20, top + 37, anchor="nw", text=dialogue,
+            width=panel_width - 40, fill="#f3eee4", font=("Yu Gothic UI", 12),
+        )
+
+    def _draw_debug_hitboxes(self, sx, sy, width: int, height: int) -> None:
+        circles = [(self.px, self.py, PLAYER_RADIUS, "#60eaff")]
+        circles.extend((enemy.x, enemy.y, enemy.radius, "#ff8888") for enemy in self.enemies)
+        circles.extend((shot.x, shot.y, shot.radius, "#ffe484") for shot in self.projectiles)
+        for x, y, radius, color in circles:
+            left, top = sx(x - radius), sy(y - radius)
+            diameter = radius * 2
+            if self._rect_in_view(left, top, diameter, diameter, width, height, 2):
+                self.canvas.create_oval(
+                    left, top, left + diameter, top + diameter, outline=color, width=2,
+                )
+
+    def _draw_debug_status(self, width: int, height: int) -> None:
+        invincibility = "ON" if self.debug_invincible else "OFF"
+        hitboxes = "ON" if self.debug_hitboxes else "OFF"
+        self.canvas.create_rectangle(
+            width / 2 - 252, height - 112, width / 2 + 252, height - 76,
+            fill="#141824", outline="#60eaff",
+        )
+        self.canvas.create_text(
+            width / 2, height - 94,
+            text=(f"DEBUG [F3]  [F4] 無敵 {invincibility}  [F5] 回復  "
+                  f"[F6] ボスへ  [F7] 次の遺跡  [F8] 判定 {hitboxes}"),
+            fill="#b9f5ff", font=("Yu Gothic UI", 10, "bold"),
+        )
 
     def _draw_fog(
         self, width: int, height: int, player_x: float, player_y: float,
@@ -3607,13 +3960,27 @@ class DarkRuins2D:
             if memory.cell(enemy.x, enemy.y) in memory.visible and not self._line_blocked(self.px, self.py, enemy.x, enemy.y):
                 marker(enemy.x, enemy.y, "#ee5b55", 4 if enemy.boss else 2)
         marker(stage(960), stage(1660), "#65b8f2", label="祠")
-        marker(stage(960), stage(230), "#70e0af", label="階段" if self.dungeon_number < 3 else "出口")
+        marker(*ARENA_EXIT, "#70e0af", label="階段" if self.dungeon_number < 3 else "出口")
         marker(self.px, self.py, "#ffffff", 4)
         self.canvas.create_text(left, top+size+13, anchor="w", text="MAP  黒:未探索  点:発見した遺物", fill="#aeb5c4", font=("Yu Gothic UI", 8))
 
     # ------------------------------------------------------------------
     # Small shared helpers
     # ------------------------------------------------------------------
+
+    def _queue_story(self, speaker: str, dialogue: str, seconds: float) -> None:
+        if not self.story_queue:
+            self.story_time_left = seconds
+        self.story_queue.append((speaker, dialogue, seconds))
+
+    def _update_story(self, dt: float) -> None:
+        if not self.story_queue:
+            return
+        self.story_time_left -= dt
+        while self.story_queue and self.story_time_left <= 0:
+            self.story_queue.popleft()
+            if self.story_queue:
+                self.story_time_left += self.story_queue[0][2]
 
     def _say(self, message: str, seconds: float = 3.0) -> None:
         self.message = message
@@ -3691,6 +4058,10 @@ def main() -> None:
 
             def __getattr__(self, _name):
                 return lambda *args, **kwargs: None
+
+            @contextmanager
+            def group(self, *args, **kwargs):
+                yield True
 
             def winfo_width(self) -> int:
                 return WIDTH
