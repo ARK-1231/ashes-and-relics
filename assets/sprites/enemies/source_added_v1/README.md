@@ -3,6 +3,11 @@
 Generated with the built-in image_gen tool. Original transparent sheets are kept here.
 The existing frames_v6 assets are unchanged.
 
+`training_dummy_source.png` is the high-resolution transparent source for the
+tutorial training dummy. Its runtime image is `../training_dummy.png`, normalized
+to a 96x96 transparent canvas with the visible base ending at y=84 to match the
+enemy contact-point convention used by the renderer.
+
 Prompt set / production specification:
 
 - ash_charger: gritty dark-fantasy pixel-art medieval enemy, rust iron helmet and armor, burnt orange scarf and short spear; idle, alternating walking poses and spear-charge preparation.

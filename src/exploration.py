@@ -65,7 +65,26 @@ class Exploration:
             for gy in range(max(0, cy-reach), min(count, cy+reach+1)):
                 tx = min(world_size-1, (gx + 0.5)*CELL_SIZE)
                 ty = min(world_size-1, (gy + 0.5)*CELL_SIZE)
-                if math.hypot(tx-x, ty-y) <= DISCOVERY_RADIUS and not line_blocked(x, y, tx, ty):
+                distance = math.hypot(tx-x, ty-y)
+                if distance > DISCOVERY_RADIUS:
+                    continue
+                center_visible = not line_blocked(x, y, tx, ty)
+                # A wall cell's center lies inside the wall, so a center-only
+                # ray can never discover it.  Check a point immediately before
+                # the target cell as well: this reveals the first blocking wall
+                # without revealing cells hidden behind that wall.
+                front_visible = False
+                if not center_visible and distance > 0:
+                    front_distance = max(
+                        0.0, distance - CELL_SIZE / math.sqrt(2) - 2.0,
+                    )
+                    ratio = front_distance / distance
+                    front_visible = not line_blocked(
+                        x, y,
+                        x + (tx - x) * ratio,
+                        y + (ty - y) * ratio,
+                    )
+                if center_visible or front_visible:
                     visible.add((gx, gy))
         self.visible = visible
         self.discovered.update(visible)

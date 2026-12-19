@@ -24,6 +24,18 @@ class GameOptions:
     def damage_multiplier(self):
         return {"やさしい": 0.65, "標準": 1.0, "難しい": 1.4}[self.difficulty]
 
+    @property
+    def enemy_hp_multiplier(self):
+        return {"やさしい": 0.85, "標準": 1.0, "難しい": 1.15}[self.difficulty]
+
+    @property
+    def windup_multiplier(self):
+        return {"やさしい": 1.30, "標準": 1.0, "難しい": 0.80}[self.difficulty]
+
+    @property
+    def healing_multiplier(self):
+        return {"やさしい": 1.30, "標準": 1.0, "難しい": 0.80}[self.difficulty]
+
 
 _audio_cache = {}
 _audio_directory = None

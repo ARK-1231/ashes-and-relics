@@ -272,6 +272,16 @@ class NewFeaturesTests(unittest.TestCase):
         memory.update(144, 144, 2000, lambda *args: False, True)
         self.assertGreater(len(memory.discovered), before)
 
+    def test_first_blocking_wall_cell_is_revealed_but_area_behind_stays_hidden(self):
+        memory = Exploration()
+
+        def wall_blocks(_x1, _y1, x2, _y2):
+            return x2 >= 192
+
+        memory.update(144, 144, 2000, wall_blocks)
+        self.assertIn((2, 1), memory.discovered)
+        self.assertNotIn((3, 1), memory.discovered)
+
 
 if __name__ == "__main__":
     unittest.main()

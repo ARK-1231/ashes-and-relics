@@ -3,9 +3,10 @@
 from dataclasses import dataclass, field
 
 
-# Window and world geometry
+# Window and world geometry.  The world is enlarged through coordinates rather
+# than additional image assets; rendering still processes only the viewport.
 WIDTH, HEIGHT = 1280, 720
-STAGE_SCALE = 1.5
+STAGE_SCALE = 2.0
 WORLD_SIZE = int(1920 * STAGE_SCALE)
 
 # Player movement and animation tuning
