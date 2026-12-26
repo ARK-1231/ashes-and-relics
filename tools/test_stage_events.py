@@ -67,6 +67,7 @@ class StageEventTests(unittest.TestCase):
         game.pending_revives = []
         game.boss_gate_locked = True
         game.dungeon_number = 3
+        game.stairs_unlocked = False
         game.story_queue = deque()
         game.truth = 0
         game.retry_used = False
@@ -75,9 +76,11 @@ class StageEventTests(unittest.TestCase):
         game._say = Mock()
         game._remove_dead()
         self.assertFalse(game.game_over)
+        self.assertFalse(game.stairs_unlocked)
         second.hp = 0
         game._remove_dead()
-        self.assertTrue(game.game_over)
+        self.assertTrue(game.stairs_unlocked)
+        self.assertFalse(game.game_over)
 
     def test_summoned_enemy_cap_is_enforced(self) -> None:
         game = DarkRuins2D.__new__(DarkRuins2D)

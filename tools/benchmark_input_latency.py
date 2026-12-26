@@ -93,8 +93,13 @@ def main():
             return
         pending["handled"] = time.perf_counter()
         action = pending["action"]
-        key = {"move": "d", "attack": "f", "dodge": "space"}[action]
-        game._key_down(SimpleNamespace(keysym=key))
+        if action == "attack":
+            click = SimpleNamespace(x=game.canvas.winfo_width() // 2 + 100,
+                                    y=game.canvas.winfo_height() // 2)
+            game._mouse_attack(click)
+            game._release_mouse_attack(click)
+        else:
+            game._key_down(SimpleNamespace(keysym={"move": "d", "dodge": "space"}[action]))
 
     def prepare():
         nonlocal pending

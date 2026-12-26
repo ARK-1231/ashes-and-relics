@@ -44,11 +44,12 @@ class Relic:
 
 @dataclass
 class TreasureChest:
-    """A dungeon chest containing one usable potion."""
+    """A potion chest that may also contain equipment."""
     x: float
     y: float
     potion: str
     opened: bool = False
+    equipment: str | None = None
 
 
 @dataclass
@@ -91,6 +92,7 @@ class Enemy:
     squad_id: int | None = None
     squad_flank: int = 0
     shield_disabled_time: float = 0.0
+    stagger_time: float = 0.0
 
     def __post_init__(self) -> None:
         if self.max_hp <= 0:
@@ -144,6 +146,7 @@ class Projectile:
     color: str = "#9d55d6"
     outline: str = "#efc8ff"
     turn_rate: float = 0.0
+    attacker: Enemy | None = None
 
 
 @dataclass

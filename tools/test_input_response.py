@@ -27,23 +27,55 @@ class InputResponseTests(unittest.TestCase):
         self.game._update_player_movement = Mock()
         self.game._aim_at_cursor = Mock()
 
-    def test_held_attack_does_not_wait_for_os_repeat(self):
+    def test_right_button_guard_requires_shield_and_respects_cooldown(self):
+        game = self.game
+        game.equipment = {"sword"}
+        game.guard_cd = game.dodge_time = 0
+        event = SimpleNamespace(x=0, y=0)
+        game._mouse_guard(event)
+        self.assertFalse(game._guarding())
+        game.equipment.add("shield")
+        game._key_down(SimpleNamespace(keysym="r"))
+        self.assertFalse(game._guarding())
+        game._mouse_guard(event)
+        self.assertTrue(game._guarding())
+        game._mouse_attack(event)
+        game._play_sound.assert_not_called()
+        game._release_guard(event)
+        self.assertEqual(game.guard_cd, 4)
+        game._mouse_guard(event)
+        self.assertFalse(game._guarding())
+        game._update_player_input(4)
+        game._mouse_guard(event)
+        self.assertTrue(game._guarding())
+        game._clear_input()
+        self.assertFalse(game._guarding())
+
+    def test_keyboard_cannot_start_or_buffer_normal_attacks(self):
+        game = self.game
         for key in ("f", "Return"):
-            with self.subTest(key=key):
-                self.setUp()
-                self.game._key_down(SimpleNamespace(keysym=key))
-                self.assertEqual(self.game._play_sound.call_count, 1)
-                self.game._update_player_input(PLAYER_ATTACK_COOLDOWN / 2)
-                self.assertEqual(self.game._play_sound.call_count, 1)
-                self.game._update_player_input(PLAYER_ATTACK_COOLDOWN / 2)
-                self.assertEqual(self.game._play_sound.call_count, 2)
-                self.game._key_up(SimpleNamespace(keysym=key))
-                self.game._update_player_input(PLAYER_ATTACK_COOLDOWN)
-                self.assertEqual(self.game._play_sound.call_count, 2)
+            for cooldown in (0, 0.05):
+                game.attack_cd = cooldown
+                game._key_down(SimpleNamespace(keysym=key))
+                game._update_player_input(0.1)
+                game._key_up(SimpleNamespace(keysym=key))
+                game._play_sound.assert_not_called()
+
+    def test_holding_left_button_repeats_until_release(self):
+        game = self.game
+        game._aim_with_mouse = Mock()
+        event = SimpleNamespace(x=0, y=0)
+        game._mouse_attack(event)
+        self.assertEqual(game._play_sound.call_count, 1)
+        game._update_player_input(PLAYER_ATTACK_COOLDOWN)
+        self.assertEqual(game._play_sound.call_count, 2)
+        game._release_mouse_attack(event)
+        game._update_player_input(PLAYER_ATTACK_COOLDOWN)
+        self.assertEqual(game._play_sound.call_count, 2)
 
     def test_hit_stop_keeps_attack_and_movement_responsive(self):
         game = self.game
-        game.keys = {"f", "d"}
+        game.keys = {"mouse_left", "d"}
         game.attack_cd = 0.01
         game.hit_stop_time = 0.045
         game.last_time = 1.0
@@ -89,7 +121,7 @@ class InputResponseTests(unittest.TestCase):
         game = self.game
         game.last_time = 1.0
         game.hit_stop_time = 0
-        game.keys = {"d", "f"}
+        game.keys = {"d", "mouse_left"}
         game.attack_input_until = game.dodge_input_until = 1000
         game.root = Mock()
         game._update = Mock()
@@ -106,23 +138,18 @@ class InputResponseTests(unittest.TestCase):
         game._update_effects.assert_called_once_with(0)
         game.root.after.assert_called_once()
 
-    def test_quick_attack_during_cooldown_is_buffered_once(self):
-        for trigger in ("click", "f"):
-            with self.subTest(trigger=trigger):
-                self.setUp()
-                game = self.game
-                game.attack_cd = 0.04
-                with patch("dark_ruins_rpg.time.perf_counter", return_value=10):
-                    if trigger == "click":
-                        game._aim_with_mouse = Mock()
-                        game._mouse_attack(SimpleNamespace(x=0, y=0))
-                    else:
-                        game._key_down(SimpleNamespace(keysym="f"))
-                        game._key_up(SimpleNamespace(keysym="f"))
-                    game._update_player_input(0.05)
-                    self.assertEqual(game._play_sound.call_count, 1)
-                    game._update_player_input(PLAYER_ATTACK_COOLDOWN)
-                    self.assertEqual(game._play_sound.call_count, 1)
+    def test_quick_click_during_cooldown_is_buffered_once(self):
+        game = self.game
+        game.attack_cd = 0.04
+        game._aim_with_mouse = Mock()
+        event = SimpleNamespace(x=0, y=0)
+        with patch("dark_ruins_rpg.time.perf_counter", return_value=10):
+            game._mouse_attack(event)
+            game._release_mouse_attack(event)
+            game._update_player_input(0.05)
+            self.assertEqual(game._play_sound.call_count, 1)
+            game._update_player_input(PLAYER_ATTACK_COOLDOWN)
+            self.assertEqual(game._play_sound.call_count, 1)
 
     def test_old_attack_input_expires(self):
         game = self.game
@@ -156,7 +183,7 @@ class InputResponseTests(unittest.TestCase):
 
     def test_focus_loss_clears_buffered_actions(self):
         game = self.game
-        game.keys = {"f", "space"}
+        game.keys = {"mouse_left", "space"}
         game.attack_input_until = game.dodge_input_until = 10
         game._clear_input()
         self.assertEqual(game.keys, set())
@@ -204,21 +231,15 @@ class InputResponseTests(unittest.TestCase):
         game._aim_at_cursor = DarkRuins2D._aim_at_cursor.__get__(game)
         return game
 
-    def test_click_and_keyboard_attacks_follow_cursor_instead_of_movement(self):
-        for trigger in ("click", "f", "Return"):
-            with self.subTest(trigger=trigger):
-                self.setUp()
-                game = self.cursor_game()
-                game.facing = (-1, 0)
-                if trigger == "click":
-                    game._mouse_attack(SimpleNamespace(x=900, y=360))
-                else:
-                    game._key_down(SimpleNamespace(keysym=trigger))
-                self.assertEqual(game.attack_direction, (1, 0))
+    def test_click_follows_cursor_instead_of_movement(self):
+        game = self.cursor_game()
+        game.facing = (-1, 0)
+        game._mouse_attack(SimpleNamespace(x=900, y=360))
+        self.assertEqual(game.attack_direction, (1, 0))
 
     def test_held_attack_refreshes_cursor_at_each_swing(self):
         game = self.cursor_game()
-        game.keys = {"f"}
+        game.keys = {"mouse_left"}
         game._update_player_input(0)
         self.assertEqual(game.attack_direction, (1, 0))
         self.cursor[0] = 400
